@@ -195,6 +195,69 @@ describe("CdpBridge", () => {
     expect(order).toEqual(["start:Page.getFrameTree", "start:Runtime.enable"]);
   });
 
+  it("refuses Runtime.enable without calling transport if tab/session tears down while awaiting Page.getFrameTree", async () => {
+    const frameTreeGate = createDeferred<unknown>();
+    const sentMethods: string[] = [];
+
+    const { transport } = createMockTransport({
+      sendCdp: vi.fn(async (_tabId, method) => {
+        sentMethods.push(method);
+        if (method === "Page.getFrameTree") {
+          return await frameTreeGate.promise;
+        }
+        return {};
+      }),
+    });
+
+    const bridge = new CdpBridge(transport);
+    const events: CdpEvent[] = [];
+    bridge.attachClient((msg) => {
+      if ("method" in msg) {
+        events.push(msg);
+      }
+    });
+
+    await bridge.handleClientMessage({
+      id: 1,
+      method: "Target.setAutoAttach",
+      params: { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
+    });
+    bridge.syncTabs([makeTab(1)]);
+    await bridge.claimTab(1);
+
+    const sessionId = (
+      events.find((e) => e.method === "Target.attachedToTarget")?.params as { sessionId: string }
+    ).sessionId;
+
+    sentMethods.length = 0;
+
+    const frameTreePromise = bridge.handleClientMessage({
+      id: 10,
+      sessionId,
+      method: "Page.getFrameTree",
+    });
+    const runtimePromise = bridge.handleClientMessage({
+      id: 11,
+      sessionId,
+      method: "Runtime.enable",
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sentMethods).toEqual(["Page.getFrameTree"]);
+
+    // Tear down tab while Page.getFrameTree is still in-flight
+    await bridge.releaseTab(1);
+
+    frameTreeGate.resolve({
+      frameTree: { frame: { id: "frame-1", url: "https://example.com/1" } },
+    });
+
+    const [, runtimeRes] = await Promise.all([frameTreePromise, runtimePromise]);
+    expect(runtimeRes.error?.message).toMatch(/Session not found/);
+    expect(sentMethods).toEqual(["Page.getFrameTree"]);
+  });
+
   it("refcounts CDP domain enables per session so raw cdp session cannot disable Playwright domains", async () => {
     const { transport, sendCdpCalls } = createMockTransport();
     const bridge = new CdpBridge(transport);

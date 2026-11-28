@@ -339,19 +339,22 @@ export class BrowserSlotManager {
   }
 
   private async cleanupLiveResources(slot: BrowserSlot): Promise<void> {
-    for (const cached of slot.pageCache.values()) {
-      await cached.cdp.detach().catch(() => {});
-    }
+    const cachedPages = [...slot.pageCache.values()];
     slot.pageCache.clear();
 
-    if (slot.bridge) {
-      slot.bridge.dispose();
-      slot.bridge = null;
-    }
+    const bridge = slot.bridge;
+    slot.bridge = null;
 
     const browser = slot.playwrightBrowser;
     slot.playwrightBrowser = undefined;
     slot.playwrightConnecting = undefined;
+
+    if (bridge) {
+      bridge.dispose();
+    }
+    for (const cached of cachedPages) {
+      await cached.cdp.detach().catch(() => {});
+    }
     if (browser) {
       await browser.close().catch(() => {});
     }

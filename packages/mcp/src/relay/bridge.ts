@@ -729,6 +729,12 @@ export class CdpBridge {
       const pendingFrameTree = this.inFlightFrameTree.get(sessionId);
       if (pendingFrameTree) {
         await pendingFrameTree.catch(() => {});
+        const stillValid =
+          this.claimedTabs.get(claimed.tabId) === claimed &&
+          (entry ? this.sessions.has(sessionId) : claimed.childSessions.has(sessionId));
+        if (!stillValid) {
+          throw new Error(`Session not found: ${sessionId}`);
+        }
       }
     }
 

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import {
   RELAY_PROTOCOL_VERSION,
@@ -20,7 +20,8 @@ import { loadOrCreateIdentity } from "../daemon/identity.js";
 import { AllowedExtensionIds } from "./extension-ids.js";
 import { RelayServer } from "./server.js";
 import { RelayBackend } from "./backend.js";
-import { MAX_BROWSERS, MAX_REMEMBERED_SLOTS } from "./browser-slot.js";
+import { BrowserSlotManager, MAX_BROWSERS, MAX_REMEMBERED_SLOTS } from "./browser-slot.js";
+import type { ExtensionConnection } from "./extension-connection.js";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void>> = [];
@@ -464,5 +465,95 @@ describe("RelayBackend", () => {
 
     await backend.release(1);
     await ext.close();
+  });
+
+  it("superseding or reconnecting a slot with active cached page/CDP session does not clobber the new bridge", async () => {
+    // Part 1: Deterministic unit test for async detach race in BrowserSlotManager.cleanupLiveResources
+    const manager = new BrowserSlotManager();
+    let resolveDetach!: () => void;
+    const detachPending = new Promise<void>((r) => {
+      resolveDetach = r;
+    });
+
+    const makeFakeConn = (browserId: string) => {
+      const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+      return {
+        browserId,
+        userAgent: "Chrome/131",
+        pairing: "paired" as const,
+        paused: false,
+        label: "Test",
+        tabs: [{ id: 1, windowId: 1, url: "https://example.com", title: "Example", active: true }],
+        isOpen: true,
+        closeWith: vi.fn(),
+        on(ev: string, fn: (...args: unknown[]) => void) {
+          const list = listeners.get(ev) ?? [];
+          list.push(fn);
+          listeners.set(ev, list);
+          return this;
+        },
+        emit(ev: string, ...args: unknown[]) {
+          for (const fn of listeners.get(ev) ?? []) {
+            fn(...args);
+          }
+        },
+      } as unknown as ExtensionConnection;
+    };
+
+    const conn1 = makeFakeConn("slot-race");
+    const slot = manager.attachConnection(conn1)!;
+    const oldBridge = slot.bridge!;
+    const oldBrowserClose = vi.fn(async () => {});
+    slot.playwrightBrowser = { close: oldBrowserClose } as never;
+    slot.pageCache.set(1, {
+      page: {} as never,
+      cdp: { detach: vi.fn(() => detachPending) } as never,
+    });
+
+    // Supersede with conn2 while old cdp.detach() will remain pending across microtasks
+    const conn2 = makeFakeConn("slot-race");
+    manager.attachConnection(conn2);
+    const newBridge = slot.bridge;
+    expect(newBridge).not.toBeNull();
+    expect(newBridge).not.toBe(oldBridge);
+
+    // Put a new cached page onto the superseded slot and resolve old cdp.detach()
+    slot.pageCache.set(1, {
+      page: {} as never,
+      cdp: { detach: vi.fn(async () => {}) } as never,
+    });
+    resolveDetach();
+    await new Promise((r) => setTimeout(r, 20));
+
+    // New bridge, new pageCache, and old browser cleanup must not interfere with the new connection
+    expect(slot.bridge).toBe(newBridge);
+    expect(slot.pageCache.size).toBe(1);
+    expect(oldBrowserClose).toHaveBeenCalledTimes(1);
+
+    // Part 2: End-to-end RelayBackend supersede with active Playwright page/CDP session
+    const { server, backend } = await setupHarness();
+    const ext1 = await connectMockExtension(server.port, "profile-supersede", {
+      pairing: "paired",
+      handleCommands: true,
+      tabs: [{ id: 1, windowId: 1, url: "https://example.com/", title: "Mock Page", active: true }],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const ctx1 = await backend.tab(1);
+    expect(ctx1.info.id).toBe(1);
+
+    const ext2 = await connectMockExtension(server.port, "profile-supersede", {
+      pairing: "paired",
+      handleCommands: true,
+      tabs: [{ id: 1, windowId: 1, url: "https://example.com/", title: "Mock Page", active: true }],
+    });
+    expect(await ext1.waitForClose()).toBe(RelayCloseCode.SUPERSEDED);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const ctx2 = await backend.tab(1);
+    expect(ctx2.info.id).toBe(1);
+    expect(ctx2.page).not.toBe(ctx1.page);
+
+    await ext2.close();
   });
 });
