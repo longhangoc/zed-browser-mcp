@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Zed Browser MCP</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="popup">
+      <header class="header">
+        <div class="brand">
+          <img src="icons/icon48.png" alt="Zed Browser MCP" class="logo" />
+          <div>
+            <h1>Zed Browser MCP</h1>
+            <p class="subtitle" id="port-summary">Relay: Auto (9210–9212)</p>
+          </div>
+        </div>
+        <span class="badge" id="status-badge">Offline</span>
+      </header>
+
+      <section class="card pairing-card hidden" id="pairing-card">
+        <h2>Pairing Request</h2>
+        <p class="hint">
+          Verify this 6-digit code matches the one shown in Zed before allowing
+          browser control:
+        </p>
+        <div class="pairing-code" id="pairing-code">--- ---</div>
+        <div class="actions">
+          <button type="button" class="btn btn-primary" id="approve-btn">
+            Allow
+          </button>
+          <button type="button" class="btn btn-danger" id="reject-btn">
+            Reject
+          </button>
+        </div>
+      </section>
+
+      <section class="card rejected-card hidden" id="rejected-card">
+        <h2>Pairing Rejected</h2>
+        <p class="hint">
+          This daemon was rejected. Click Allow if you trust this local Zed
+          Browser MCP session.
+        </p>
+        <div class="actions">
+          <button type="button" class="btn btn-primary" id="allow-rejected-btn">
+            Allow
+          </button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="row">
+          <div>
+            <div class="label">Browser Control</div>
+            <div class="meta" id="tabs-summary">0 controllable tabs</div>
+          </div>
+          <button type="button" class="btn btn-secondary" id="pause-btn">
+            Stop
+          </button>
+        </div>
+
+        <div class="divider"></div>
+
+        <form class="field-group" id="label-form">
+          <label for="label-input">Profile Label</label>
+          <div class="input-row">
+            <input
+              id="label-input"
+              type="text"
+              placeholder="e.g. Work, Personal"
+              maxlength="48"
+            />
+            <button type="submit" class="btn btn-secondary">Save</button>
+          </div>
+        </form>
+
+        <form class="field-group" id="port-form">
+          <label for="port-input">Daemon Port (Auto or 1024–65535)</label>
+          <div class="input-row">
+            <input
+              id="port-input"
+              type="text"
+              inputmode="numeric"
+              placeholder="auto (9210–9212)"
+            />
+            <button type="submit" class="btn btn-secondary">Apply</button>
+            <button type="button" class="btn btn-ghost" id="port-auto-btn">
+              Auto
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <p class="error-banner hidden" id="error-banner" role="alert"></p>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

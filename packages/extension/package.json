@@ -1,0 +1,20 @@
+{
+  "name": "@zed-browser-mcp/extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsup && node scripts/build-manifest.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@zed-browser-mcp/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.3.8",
+    "tsup": "^8.3.5",
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.0"
+  }
+}

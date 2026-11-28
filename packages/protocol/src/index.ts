@@ -4,9 +4,9 @@ export const RELAY_PORTS = [9210, 9211, 9212] as const;
 
 /**
  * Deterministic 32-char (a-p) Chrome extension ID derived from the extension's
- * manifest public key. Replaced in Task 7 with the generated MV3 key ID.
+ * manifest public key.
  */
-export const SELF_BUILT_EXTENSION_ID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+export const SELF_BUILT_EXTENSION_ID = "hbhlphnojdoiahknodnpcadkmpanckmo";
 
 export const RelayCloseCode = {
   PROTOCOL_ERROR: 4000,
