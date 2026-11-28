@@ -1,6 +1,6 @@
 import type { Locator, Page } from "playwright-core";
 import { hiddenTabs } from "./hidden-tabs.js";
-import { isPageClosedError, sleep, StepError } from "./output.js";
+import { errorMessage, isPageClosedError, sleep, StepError } from "./output.js";
 import { describeTarget, parseTarget, toLocator, type Target } from "./targets.js";
 
 export const ACTION_TIMEOUT_MS = 10_000;
@@ -45,17 +45,20 @@ export async function preparePointer(locator: Locator, source: string): Promise<
     await hiddenTabs.ensureVisible(page);
   }
 
+  let box: Awaited<ReturnType<Locator["boundingBox"]>>;
   try {
     await locator.waitFor({ state: "visible", timeout: ACTION_TIMEOUT_MS });
     await locator.scrollIntoViewIfNeeded({ timeout: ACTION_TIMEOUT_MS });
+    box = await locator.boundingBox({ timeout: ACTION_TIMEOUT_MS });
   } catch (err) {
     if (err instanceof StepError || isPageClosedError(err)) {
       throw err;
     }
-    throw new StepError(`Target "${source}" did not become visible`, { cause: err });
+    throw new StepError(`Target "${source}" did not become visible: ${errorMessage(err)}`, {
+      cause: err,
+    });
   }
 
-  const box = await locator.boundingBox({ timeout: ACTION_TIMEOUT_MS });
   if (!box || box.width <= 0 || box.height <= 0) {
     throw new StepError(`Target "${source}" is not visible or has zero bounding box.`);
   }

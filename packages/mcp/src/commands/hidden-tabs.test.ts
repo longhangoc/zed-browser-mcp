@@ -56,4 +56,31 @@ describe("hiddenTabs", () => {
     } as unknown as Page;
     await expect(hiddenTabs.ensureVisible(hiddenPage)).rejects.toThrow(HIDDEN_TAB_MESSAGE);
   });
+
+  it("removes page-to-CDP association on untrack(tabId) and clear()", async () => {
+    const send1 = vi.fn().mockResolvedValue({});
+    const cdp1 = { send: send1 } as unknown as CDPSession;
+    const page1 = {
+      evaluate: vi.fn().mockResolvedValue("visible"),
+    } as unknown as Page;
+
+    hiddenTabs.track(201, cdp1, page1);
+    hiddenTabs.untrack(201);
+
+    await hiddenTabs.ensureVisible(page1);
+    expect(send1).not.toHaveBeenCalled();
+
+    const send2 = vi.fn().mockResolvedValue({});
+    const cdp2 = { send: send2 } as unknown as CDPSession;
+    const page2 = {
+      evaluate: vi.fn().mockResolvedValue("visible"),
+    } as unknown as Page;
+
+    hiddenTabs.track(202, cdp2);
+    hiddenTabs.bindPage(202, page2);
+    hiddenTabs.clear();
+
+    await hiddenTabs.ensureVisible(page2);
+    expect(send2).not.toHaveBeenCalled();
+  });
 });
