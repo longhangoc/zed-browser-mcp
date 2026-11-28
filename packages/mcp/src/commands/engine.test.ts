@@ -2,8 +2,10 @@ import { EventEmitter } from "node:events";
 import type { CDPSession, Dialog, Locator, Page } from "playwright-core";
 import { describe, expect, it, vi } from "vitest";
 import type { BrowserBackend, BrowserInfo, SessionIO, TabInfo } from "../contracts.js";
+import { releaseAgentCdp, waitForCdpEvent } from "./cdp.js";
 import { CommandEngine } from "./engine.js";
 import { MAX_IMAGES, RESPONSE_CAP } from "./output.js";
+import { createTabState } from "./tab-state.js";
 
 function makeTinyJpeg(): Buffer {
   return Buffer.from([
@@ -337,7 +339,6 @@ describe("CommandEngine", () => {
     expect(resumeText).toContain("✓ dialog accept");
     expect(resumeText).not.toContain("42-secret");
 
-    // Verify dialog dismiss and error when no dialog is active
     const noDialogRes = await engine.execute("sess-1", io, [], "dialog dismiss");
     expect(noDialogRes.isError).toBe(true);
 
@@ -345,6 +346,126 @@ describe("CommandEngine", () => {
     const dismissRes = await engine.execute("sess-1", io, [], "dialog dismiss");
     expect(dismissRes.isError).not.toBe(true);
     expect(dismissed).toBe(true);
+  });
+
+  it("handles chained sequential dialogs without deadlocking dialog accept/dismiss", async () => {
+    const page = createMockPage();
+    const cdp = createMockCdp();
+    const backend = createStubBackend(page, cdp);
+    const engine = new CommandEngine(backend);
+    const io = createMockIO();
+
+    (page.mouse.click as ReturnType<typeof vi.fn>).mockImplementation(() => {
+      return new Promise<void>((resolve) => {
+        const dialog2 = {
+          type: () => "confirm",
+          message: () => "Second dialog",
+          defaultValue: () => "",
+          accept: vi.fn(async () => resolve()),
+          dismiss: vi.fn(async () => resolve()),
+        } as unknown as Dialog;
+
+        const dialog1 = {
+          type: () => "alert",
+          message: () => "First dialog",
+          defaultValue: () => "",
+          accept: vi.fn(async () => {
+            queueMicrotask(() => page.emit("dialog", dialog2));
+          }),
+          dismiss: vi.fn(async () => {
+            queueMicrotask(() => page.emit("dialog", dialog2));
+          }),
+        } as unknown as Dialog;
+
+        queueMicrotask(() => page.emit("dialog", dialog1));
+      });
+    });
+
+    const step1Res = await engine.execute(
+      "sess-1",
+      io,
+      [],
+      ["click #chain", "snapshot"].join("\n"),
+    );
+    expect(step1Res.isError).not.toBe(true);
+    const text1 = step1Res.content[0]?.type === "text" ? step1Res.content[0].text : "";
+    expect(text1).toContain("First dialog");
+
+    const step2Res = await engine.execute(
+      "sess-1",
+      io,
+      [],
+      ["dialog accept", "snapshot"].join("\n"),
+    );
+    expect(step2Res.isError).not.toBe(true);
+    const text2 = step2Res.content[0]?.type === "text" ? step2Res.content[0].text : "";
+    expect(text2).toContain("Second dialog");
+    expect(page.ariaSnapshot).not.toHaveBeenCalled();
+
+    const step3Res = await engine.execute("sess-1", io, [], "dialog dismiss");
+    expect(step3Res.isError).not.toBe(true);
+    const text3 = step3Res.content[0]?.type === "text" ? step3Res.content[0].text : "";
+    expect(text3).toContain("✓ dialog dismiss");
+  });
+
+  it("does not re-execute eval expressions when a runtime error occurs", async () => {
+    const page = createMockPage();
+    let pageCalls = 0;
+    let locatorCalls = 0;
+
+    (page.evaluate as ReturnType<typeof vi.fn>).mockImplementation(
+      async (fn: unknown, arg?: unknown) => {
+        if (typeof fn === "function" && String(fn).includes("visibilityState")) {
+          return "visible";
+        }
+        if (typeof fn === "function") {
+          (globalThis as Record<string, unknown>).__incPage = () => {
+            pageCalls += 1;
+            throw new Error("boom-page");
+          };
+          try {
+            return (fn as (source: string) => unknown)(arg as string);
+          } finally {
+            delete (globalThis as Record<string, unknown>).__incPage;
+          }
+        }
+        return undefined;
+      },
+    );
+
+    const cardLoc = page.locator("#card");
+    (cardLoc.evaluate as ReturnType<typeof vi.fn>).mockImplementation(
+      async (fn: (el: Element, source: string) => unknown, arg: string) => {
+        (globalThis as Record<string, unknown>).__incLoc = () => {
+          locatorCalls += 1;
+          throw new Error("boom-locator");
+        };
+        try {
+          return fn({} as Element, arg);
+        } finally {
+          delete (globalThis as Record<string, unknown>).__incLoc;
+        }
+      },
+    );
+
+    const cdp = createMockCdp();
+    const backend = createStubBackend(page, cdp);
+    const engine = new CommandEngine(backend);
+    const io = createMockIO();
+
+    const pageErrRes = await engine.execute("sess-1", io, [], 'eval "globalThis.__incPage()"');
+    expect(pageErrRes.isError).toBe(true);
+    expect(pageCalls).toBe(1);
+    expect(pageErrRes.content[0]?.type === "text" ? pageErrRes.content[0].text : "").toContain(
+      "boom-page",
+    );
+
+    const locErrRes = await engine.execute("sess-1", io, [], 'eval "globalThis.__incLoc()" #card');
+    expect(locErrRes.isError).toBe(true);
+    expect(locatorCalls).toBe(1);
+    expect(locErrRes.content[0]?.type === "text" ? locErrRes.content[0].text : "").toContain(
+      "boom-locator",
+    );
   });
 
   it("supports console --errors, requests --static / --filter, and request <id> --body", async () => {
@@ -483,9 +604,23 @@ describe("CommandEngine", () => {
     expect(helpCdpText).toContain("cdp");
     expect(helpCdpText).toContain("Domain.method");
 
-    // Closing the tab should release agent CDP subscriptions and disable enabled domains
     await engine.execute("sess-1", io, ["cdp"], "tab close 1");
     expect(cdp.send).toHaveBeenCalledWith("DOM.disable");
+  });
+
+  it("rejects unsubscribed cdp wait and detaches listener when releaseAgentCdp runs", async () => {
+    const cdp = createMockCdp();
+    const state = createTabState(1);
+    state.cdp.session = cdp;
+
+    const pending = waitForCdpEvent(state, "Network.loadingFinished", 5_000);
+    expect(cdp.listenerCount("Network.loadingFinished")).toBe(1);
+
+    await releaseAgentCdp(state);
+
+    await expect(pending).rejects.toThrow("CDP session released.");
+    expect(cdp.listenerCount("Network.loadingFinished")).toBe(0);
+    expect(state.cdp.waiters).toHaveLength(0);
   });
 
   it("supports snapshot, find, get, eval, upload, tab, browser, and unavailability checks", async () => {
@@ -532,7 +667,6 @@ describe("CommandEngine", () => {
       expect.any(Object),
     );
 
-    // When backend is unavailable, browser commands fail with reason while `help` still succeeds
     (backend.unavailableReason as ReturnType<typeof vi.fn>).mockReturnValue(
       "Browser pairing required. Enter code 123 456.",
     );

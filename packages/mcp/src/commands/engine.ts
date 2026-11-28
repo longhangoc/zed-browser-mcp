@@ -257,7 +257,7 @@ export class CommandEngine {
         };
 
         let result: CommandResult;
-        if (def.requiresTab && def.name !== "dialog" && tabCtx) {
+        if (def.requiresTab && tabCtx) {
           const state = tabCtx.state;
           const stepPromise = def.run(ctx);
           let dialogWaiter: ((active: ActiveDialog) => void) | undefined;

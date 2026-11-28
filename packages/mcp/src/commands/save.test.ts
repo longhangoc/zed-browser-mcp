@@ -123,13 +123,20 @@ describe("save.ts", () => {
       expect(page.evaluate).toHaveBeenCalledTimes(1);
     });
 
-    it("falls back to CDP scale when page.evaluate resize fails on oversized screenshot", async () => {
+    it("uses CSS layout viewport dimensions and DPR scaling in CDP fallback on HiDPI screens", async () => {
       const oversizedJpeg = makeJpegWithSize(3136, 1568);
       const scaledJpeg = makeJpegWithSize(1568, 784);
       const io = createMemoryIO();
 
       const cdp = {
-        send: vi.fn().mockResolvedValue({ data: scaledJpeg.toString("base64") }),
+        send: vi.fn(async (method: string) => {
+          if (method === "Page.getLayoutMetrics") {
+            return {
+              cssLayoutViewport: { clientWidth: 1568, clientHeight: 784 },
+            };
+          }
+          return { data: scaledJpeg.toString("base64") };
+        }),
       } as unknown as CDPSession;
 
       const page = {
@@ -149,11 +156,75 @@ describe("save.ts", () => {
         "Page.captureScreenshot",
         expect.objectContaining({
           format: "jpeg",
-          clip: expect.objectContaining({ scale: 0.5 }),
+          clip: {
+            x: 0,
+            y: 0,
+            width: 1568,
+            height: 784,
+            scale: 0.5,
+          },
         }),
       );
       expect(result.data).toBe(scaledJpeg.toString("base64"));
       expect(io.writeFile).not.toHaveBeenCalled();
+    });
+
+    it("uses target element CSS bounding box and scroll offset in CDP fallback", async () => {
+      const oversizedElementJpeg = makeJpegWithSize(2000, 2000);
+      const scaledJpeg = makeJpegWithSize(1568, 1568);
+      const io = createMemoryIO();
+
+      const locator = {
+        first: vi.fn().mockReturnThis(),
+        waitFor: vi.fn().mockResolvedValue(undefined),
+        count: vi.fn().mockResolvedValue(1),
+        scrollIntoViewIfNeeded: vi.fn().mockResolvedValue(undefined),
+        boundingBox: vi.fn().mockResolvedValue({ x: 40, y: 120, width: 1000, height: 1000 }),
+        screenshot: vi.fn().mockResolvedValue(oversizedElementJpeg),
+      } as unknown as Locator;
+
+      const cdp = {
+        send: vi.fn(async (method: string) => {
+          if (method === "Page.getLayoutMetrics") {
+            return {
+              cssVisualViewport: { pageX: 0, pageY: 300 },
+            };
+          }
+          return { data: scaledJpeg.toString("base64") };
+        }),
+      } as unknown as CDPSession;
+
+      const page = {
+        locator: vi.fn(() => locator),
+        evaluate: vi.fn(async (fn: unknown) => {
+          if (String(fn).includes("visibilityState")) {
+            return "visible";
+          }
+          throw new Error("CSP blocked");
+        }),
+      } as unknown as Page;
+
+      const args = parseArgs("screenshot", tokenize("#card"), {
+        boolean: ["full"],
+        value: ["path"],
+      });
+      const result = await screenshot({ page, cdp, io, args });
+
+      expect(cdp.send).toHaveBeenCalledWith(
+        "Page.captureScreenshot",
+        expect.objectContaining({
+          format: "jpeg",
+          captureBeyondViewport: true,
+          clip: {
+            x: 40,
+            y: 420,
+            width: 1000,
+            height: 1000,
+            scale: 1568 / 2000,
+          },
+        }),
+      );
+      expect(result.data).toBe(scaledJpeg.toString("base64"));
     });
 
     it("fails immediately with HIDDEN_TAB_MESSAGE when tab stays hidden", async () => {

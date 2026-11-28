@@ -1,5 +1,5 @@
 import path from "node:path";
-import type { CDPSession, Page } from "playwright-core";
+import type { CDPSession, Locator, Page } from "playwright-core";
 import type { SessionIO } from "../contracts.js";
 import { resolveOne } from "./actions.js";
 import { hiddenTabs } from "./hidden-tabs.js";
@@ -32,6 +32,19 @@ export interface DownloadResult {
   path: string;
   byteLength: number;
   url: string;
+}
+
+interface LayoutMetricsResult {
+  cssLayoutViewport?: { clientWidth?: number; clientHeight?: number };
+  layoutViewport?: { clientWidth?: number; clientHeight?: number };
+  cssVisualViewport?: {
+    pageX?: number;
+    pageY?: number;
+    clientWidth?: number;
+    clientHeight?: number;
+  };
+  cssContentSize?: { width?: number; height?: number };
+  contentSize?: { width?: number; height?: number };
 }
 
 const SOF_MARKERS = new Set([
@@ -87,11 +100,74 @@ export function getJpegDimensions(buf: Uint8Array): { width: number; height: num
   return undefined;
 }
 
+async function computeCdpClip(
+  cdp: CDPSession,
+  dims: { width: number; height: number },
+  isFullPage: boolean,
+  locator?: Locator,
+): Promise<{ x: number; y: number; width: number; height: number; scale: number }> {
+  const metrics = (await cdp
+    .send("Page.getLayoutMetrics")
+    .catch(() => undefined)) as LayoutMetricsResult | undefined;
+
+  if (locator) {
+    const box = await locator.boundingBox().catch(() => null);
+    if (box && box.width > 0 && box.height > 0) {
+      const pageX = metrics?.cssVisualViewport?.pageX ?? 0;
+      const pageY = metrics?.cssVisualViewport?.pageY ?? 0;
+      const dpr = Math.max(1, dims.width / box.width, dims.height / box.height);
+      const maxPhysicalSide = Math.max(box.width * dpr, box.height * dpr);
+      const scale = Math.min(1, SCREENSHOT_MAX_SIDE / maxPhysicalSide);
+      return {
+        x: box.x + pageX,
+        y: box.y + pageY,
+        width: box.width,
+        height: box.height,
+        scale,
+      };
+    }
+  }
+
+  const cssWidth = isFullPage
+    ? (metrics?.cssContentSize?.width ?? metrics?.contentSize?.width)
+    : (metrics?.cssLayoutViewport?.clientWidth ??
+      metrics?.layoutViewport?.clientWidth ??
+      metrics?.cssVisualViewport?.clientWidth);
+  const cssHeight = isFullPage
+    ? (metrics?.cssContentSize?.height ?? metrics?.contentSize?.height)
+    : (metrics?.cssLayoutViewport?.clientHeight ??
+      metrics?.layoutViewport?.clientHeight ??
+      metrics?.cssVisualViewport?.clientHeight);
+
+  if (cssWidth && cssHeight && cssWidth > 0 && cssHeight > 0) {
+    const dpr = Math.max(1, dims.width / cssWidth, dims.height / cssHeight);
+    const maxPhysicalSide = Math.max(cssWidth * dpr, cssHeight * dpr);
+    const scale = Math.min(1, SCREENSHOT_MAX_SIDE / maxPhysicalSide);
+    return {
+      x: 0,
+      y: 0,
+      width: cssWidth,
+      height: cssHeight,
+      scale,
+    };
+  }
+
+  const longest = Math.max(dims.width, dims.height);
+  return {
+    x: 0,
+    y: 0,
+    width: dims.width,
+    height: dims.height,
+    scale: Math.min(1, SCREENSHOT_MAX_SIDE / longest),
+  };
+}
+
 async function resizeJpegIfNeeded(
   page: Page,
   cdp: CDPSession | undefined,
   rawBuffer: Buffer,
   isFullPage: boolean,
+  locator?: Locator,
 ): Promise<Buffer> {
   const dims = getJpegDimensions(rawBuffer);
   if (!dims) {
@@ -143,19 +219,13 @@ async function resizeJpegIfNeeded(
       throw err;
     }
     if (cdp && typeof cdp.send === "function") {
-      const scale = SCREENSHOT_MAX_SIDE / longest;
+      const clip = await computeCdpClip(cdp, dims, isFullPage, locator);
       const cdpRes = (await cdp.send("Page.captureScreenshot", {
         format: "jpeg",
         quality: SCREENSHOT_QUALITY,
         fromSurface: true,
-        ...(isFullPage ? { captureBeyondViewport: true } : {}),
-        clip: {
-          x: 0,
-          y: 0,
-          width: dims.width,
-          height: dims.height,
-          scale,
-        },
+        ...(isFullPage || locator ? { captureBeyondViewport: true } : {}),
+        clip,
       })) as { data?: string } | undefined;
       if (cdpRes?.data) {
         return Buffer.from(cdpRes.data, "base64");
@@ -270,10 +340,11 @@ export async function screenshot(ctx: SaveContext): Promise<ScreenshotResult> {
   await hiddenTabs.ensureVisible(page);
 
   let rawBuffer: Buffer;
+  let targetLocator: Locator | undefined;
   if (targetArg) {
-    const locator = await resolveOne(page, targetArg);
-    await locator.scrollIntoViewIfNeeded();
-    rawBuffer = await locator.screenshot({ type: "jpeg", quality: SCREENSHOT_QUALITY });
+    targetLocator = await resolveOne(page, targetArg);
+    await targetLocator.scrollIntoViewIfNeeded();
+    rawBuffer = await targetLocator.screenshot({ type: "jpeg", quality: SCREENSHOT_QUALITY });
   } else {
     rawBuffer = await page.screenshot({
       type: "jpeg",
@@ -282,7 +353,7 @@ export async function screenshot(ctx: SaveContext): Promise<ScreenshotResult> {
     });
   }
 
-  const finalBuffer = await resizeJpegIfNeeded(page, cdp, rawBuffer, fullPage);
+  const finalBuffer = await resizeJpegIfNeeded(page, cdp, rawBuffer, fullPage, targetLocator);
   let savedPath: string | undefined;
   if (pathFlag !== undefined) {
     if (pathFlag.trim().length === 0) {
@@ -306,7 +377,7 @@ export async function pdf(ctx: SaveContext): Promise<PdfResult> {
   const flagPath = typeof args.flags.path === "string" ? args.flags.path : undefined;
   const positionalPath = args.args[0];
   if (flagPath !== undefined && positionalPath !== undefined) {
-    throw new StepError('Specify either positional <path> or "--path" for "pdf", not both.');
+    throw new StepError('Specify either positional <path> or "--path", not both.');
   }
   const explicitPath = flagPath ?? positionalPath;
   const landscape = Boolean(args.flags.landscape);

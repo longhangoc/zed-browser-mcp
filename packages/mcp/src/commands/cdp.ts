@@ -86,6 +86,7 @@ export async function waitForCdpEvent(
         } else if (typeof session.removeListener === "function") {
           session.removeListener(event as never, tempHandler as never);
         }
+        tempHandler = undefined;
       }
       state.cdp.waiters = state.cdp.waiters.filter((w) => w !== waiter);
     };
@@ -119,9 +120,8 @@ export async function waitForCdpEvent(
       reject(new StepError(`Timed out waiting for CDP event "${event}" after ${timeoutMs} ms.`));
     }, timeoutMs);
 
-    if (state.cdp.subscribedEvents.has(event)) {
-      state.cdp.waiters.push(waiter);
-    } else {
+    state.cdp.waiters.push(waiter);
+    if (!state.cdp.subscribedEvents.has(event)) {
       tempHandler = (params: unknown) => {
         waiter.resolve(params);
       };
@@ -133,7 +133,7 @@ export async function waitForCdpEvent(
 export async function releaseAgentCdp(state: TabState): Promise<void> {
   const session = state.cdp.session;
 
-  for (const waiter of state.cdp.waiters) {
+  for (const waiter of [...state.cdp.waiters]) {
     waiter.reject(new StepError("CDP session released."));
   }
   state.cdp.waiters = [];

@@ -914,23 +914,31 @@ export const COMMANDS: readonly CommandDef[] = [
       if (target) {
         const locator = await resolveOne(page, target);
         result = await locator.evaluate((el, source) => {
-          let value: unknown;
+          let fn: (arg: Element) => unknown;
           try {
-            value = new Function("el", `return (${source});`)(el);
-          } catch {
-            value = new Function("el", source)(el);
+            fn = new Function("el", `return (${source});`) as (arg: Element) => unknown;
+          } catch (compileErr) {
+            if (!(compileErr instanceof SyntaxError)) {
+              throw compileErr;
+            }
+            fn = new Function("el", source) as (arg: Element) => unknown;
           }
+          const value = fn(el);
           return typeof value === "function" ? (value as (arg: Element) => unknown)(el) : value;
         }, code);
       } else {
         try {
           result = await page.evaluate((source) => {
-            let value: unknown;
+            let fn: () => unknown;
             try {
-              value = new Function(`return (${source});`)();
-            } catch {
-              value = new Function(source)();
+              fn = new Function(`return (${source});`) as () => unknown;
+            } catch (compileErr) {
+              if (!(compileErr instanceof SyntaxError)) {
+                throw compileErr;
+              }
+              fn = new Function(source) as () => unknown;
             }
+            const value = fn();
             return typeof value === "function" ? (value as () => unknown)() : value;
           }, code);
         } catch (err) {
