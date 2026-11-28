@@ -2,7 +2,6 @@
 
 Date: 2026-11-28
 Status: Ready for Approval (Builder Check Complete)
-Workspace: `/home/hangocvuonglong/Downloads/zed tien ich`
 
 ## 1. Intent & Why
 

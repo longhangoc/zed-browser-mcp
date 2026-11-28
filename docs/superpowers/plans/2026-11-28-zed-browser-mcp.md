@@ -8,7 +8,7 @@
 
 **Tech Stack:** TypeScript, Node.js (>= 20), pnpm workspaces, `@modelcontextprotocol/sdk`, `playwright-core`, `ws`, `tsup`, `vitest`, Chrome Manifest V3 (`chrome.debugger`), Rust (`zed_extension_api 0.7.0`, `wasm32-wasip2`).
 
-**Spec:** [2026-11-28-zed-browser-mcp-design.md](file:///home/hangocvuonglong/Downloads/zed%20tien%20ich/docs/superpowers/specs/2026-11-28-zed-browser-mcp-design.md)
+**Spec:** [2026-11-28-zed-browser-mcp-design.md](../specs/2026-11-28-zed-browser-mcp-design.md)
 
 ## Global Constraints
 
