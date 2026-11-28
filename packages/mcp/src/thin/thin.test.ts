@@ -3,7 +3,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { WebSocketServer } from "ws";
+import WebSocket, { WebSocketServer } from "ws";
 import type { ClientMessage } from "@zed-browser-mcp/protocol";
 import { startDaemon, type DaemonHandle } from "../daemon/main.js";
 import { resolveUserPath } from "../utils/paths.js";
@@ -284,5 +284,40 @@ describe("ThinClient daemon lifecycle & forwarding", () => {
       resolvedPath: expectedOut,
     });
     expect(fs.readFileSync(expectedOut, "utf8")).toBe("binary-data");
+  });
+
+  it("handles post-open socket error events without crashing ThinClient and reconnects on next call", async () => {
+    const homeDir = makeTempDir();
+    const daemon = await startDaemon({
+      homeDir,
+      port: 0,
+      idleMs: 60_000,
+      stderr: false,
+      exitOnShutdown: false,
+    });
+    daemons.push(daemon);
+
+    const client = new ThinClient({
+      homeDir,
+      port: 0,
+    });
+    clients.push(client);
+
+    const toolsBefore = await client.listTools();
+    expect(toolsBefore[0]?.name).toBe("browser");
+
+    const activeWs = (client as unknown as { ws: WebSocket | null }).ws;
+    expect(activeWs).not.toBeNull();
+    activeWs!.emit("error", new Error("ECONNRESET"));
+    activeWs!.emit("error", new Error("EPIPE"));
+
+    expect((client as unknown as { ws: WebSocket | null }).ws).toBeNull();
+
+    const helpAfter = await client.callTool("browser", { commands: "help" });
+    expect(helpAfter.isError).toBe(false);
+    expect(helpAfter.content[0]).toMatchObject({
+      type: "text",
+      text: expect.stringContaining("✓ help"),
+    });
   });
 });

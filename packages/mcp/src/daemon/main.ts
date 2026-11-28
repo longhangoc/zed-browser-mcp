@@ -140,6 +140,7 @@ export interface DaemonOptions {
   maxLogBytes?: number;
   rpcTimeoutMs?: number;
   exitOnShutdown?: boolean;
+  onClientSocket?: (ws: WebSocket) => void;
 }
 
 export interface DaemonHandle {
@@ -513,16 +514,38 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
       }
     });
 
-    ws.once("close", () => {
+    let cleanedUp = false;
+    const cleanupSession = (reason: string) => {
+      if (cleanedUp) {
+        return;
+      }
+      cleanedUp = true;
       sessions.delete(session);
       allowedExtensionIds.removeSessionIds(session.sessionId);
       for (const [id, pending] of session.pendingFileRpcs) {
         clearTimeout(pending.timer);
-        pending.reject(new Error("Client WebSocket disconnected."));
+        pending.reject(new Error(reason));
         session.pendingFileRpcs.delete(id);
       }
       scheduleIdleTimer();
+    };
+
+    ws.on("error", (err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      logger.error(`Client WebSocket error (${session.sessionId}): ${msg}`);
+      cleanupSession(`Client WebSocket error: ${msg}`);
+      try {
+        ws.terminate();
+      } catch {
+        // Ignore terminate errors.
+      }
     });
+
+    ws.once("close", () => {
+      cleanupSession("Client WebSocket disconnected.");
+    });
+
+    options.onClientSocket?.(ws);
   };
 
   const portsToTry: number[] =

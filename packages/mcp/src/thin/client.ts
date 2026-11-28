@@ -441,13 +441,16 @@ export class ThinClient {
         fail(err);
       });
 
-      ws.once("error", (err) => {
+      const onHandshakeError = (err: Error) => {
         fail(err);
-      });
+      };
+
+      ws.once("error", onHandshakeError);
 
       ws.once("open", () => {
         if (!settled) {
           settled = true;
+          ws.off("error", onHandshakeError);
           this.attachSocketHandlers(ws);
           this.sendHello(ws);
           resolve(ws);
@@ -556,6 +559,19 @@ export class ThinClient {
           clearTimeout(callPending.timer);
           callPending.reject(new Error(parsed.message));
         }
+      }
+    });
+
+    ws.on("error", (err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (this.ws === ws) {
+        this.ws = null;
+      }
+      this.rejectAllPending(`Connection to Zed Browser MCP daemon error: ${msg}`);
+      try {
+        ws.terminate();
+      } catch {
+        // Ignore terminate errors.
       }
     });
 

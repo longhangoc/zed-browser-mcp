@@ -303,4 +303,46 @@ describe("Daemon lifecycle", () => {
     const body = (await statusRes.json()) as { version: string };
     expect(body.version).toBe("0.1.0");
   });
+
+  it("handles emitted socket error events on /client without crashing the daemon", async () => {
+    const homeDir = makeTempHome();
+    const serverClientSockets: WebSocket[] = [];
+    const daemon = await startDaemon({
+      homeDir,
+      port: 0,
+      idleMs: 60_000,
+      stderr: false,
+      exitOnShutdown: false,
+      onClientSocket: (ws) => {
+        serverClientSockets.push(ws);
+      },
+    });
+    runningDaemons.push(daemon);
+
+    const ws1 = await connectClientWs(daemon.port, daemon.token);
+    ws1.send(JSON.stringify({ type: "hello", sessionId: "sess-err-1", capabilities: [] }));
+
+    await new Promise<void>((resolve) => {
+      const poll = () => (serverClientSockets.length >= 1 ? resolve() : setTimeout(poll, 10));
+      poll();
+    });
+
+    const serverWs = serverClientSockets[0]!;
+    serverWs.emit("error", new Error("ECONNRESET"));
+    serverWs.emit("error", new Error("EPIPE"));
+
+    const statusRes = await fetch(`http://127.0.0.1:${daemon.port}/status`);
+    expect(statusRes.status).toBe(200);
+
+    const logText = fs.readFileSync(path.join(homeDir, "daemon.log"), "utf8");
+    expect(logText).toContain("Client WebSocket error");
+    expect(logText).toContain("ECONNRESET");
+
+    const ws2 = await connectClientWs(daemon.port, daemon.token);
+    ws2.send(JSON.stringify({ type: "hello", sessionId: "sess-err-2", capabilities: [] }));
+    const listPromise = waitForClientMessage(ws2, (m) => m.type === "tools/list" && m.id === "after-err");
+    ws2.send(JSON.stringify({ type: "tools/list", id: "after-err" }));
+    const listResp = await listPromise;
+    expect(listResp.type).toBe("tools/list");
+  });
 });
