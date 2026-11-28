@@ -80,9 +80,20 @@ export function errorMessage(err: unknown): string {
 const PAGE_CLOSED_RE =
   /target (?:page, context or browser )?has been closed|target closed|page has been closed|page closed|browser has been closed|context has been closed|session closed/i;
 
+const TAB_UNAVAILABLE_RE =
+  /\btab (?:\d+ )?(?:not found|is no longer open)\b|restricted browser url cannot be controlled|incognito access is not enabled|cannot access (?:a )?chrome(?:-extension)?:\/\/ url|no tab with given id/i;
+
 export function isPageClosedError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   return PAGE_CLOSED_RE.test(msg);
+}
+
+export function isTabUnavailableError(err: unknown): boolean {
+  if (isPageClosedError(err)) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return TAB_UNAVAILABLE_RE.test(msg);
 }
 
 export function compactJson(val: unknown): string {

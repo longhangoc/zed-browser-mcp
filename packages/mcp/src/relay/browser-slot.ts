@@ -264,6 +264,14 @@ export class BrowserSlotManager {
     return slot.getTabInfoByNativeId(tab.id)!;
   }
 
+  removeSingleTab(slot: BrowserSlot, nativeTabId: number): void {
+    if (!slot.connection) {
+      return;
+    }
+    slot.connection.tabs = slot.connection.tabs.filter((t) => t.id !== nativeTabId);
+    this.syncSlotTabs(slot, slot.connection.tabs, slot.pairing === "paired");
+  }
+
   private syncSlotTabs(slot: BrowserSlot, tabs: TabSnapshot[], pruneReconnect: boolean): void {
     const seenNative = new Set<number>();
 

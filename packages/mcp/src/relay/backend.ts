@@ -263,6 +263,10 @@ export class RelayBackend implements BrowserBackend {
     this.ensureSlotReady(slot);
     await this.release(targetId);
     await slot.connection!.closeTab(nativeTabId);
+    this.slots.removeSingleTab(slot, nativeTabId);
+    if (slot.connection) {
+      slot.bridge?.syncTabs(slot.connection.tabs);
+    }
   }
 
   async release(publicTabId: number): Promise<void> {

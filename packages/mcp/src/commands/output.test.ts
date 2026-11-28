@@ -10,6 +10,7 @@ import {
   compactJson,
   errorMessage,
   isPageClosedError,
+  isTabUnavailableError,
   readCap,
   sleep,
 } from "./output.js";
@@ -102,6 +103,21 @@ describe("isPageClosedError", () => {
     ).toBe(true);
     expect(isPageClosedError(new Error("Session closed"))).toBe(true);
     expect(isPageClosedError(new Error("Timeout 10000ms exceeded"))).toBe(false);
+  });
+});
+
+describe("isTabUnavailableError", () => {
+  it("detects missing, closed, and restricted-URL tab errors without matching generic errors", () => {
+    expect(isTabUnavailableError(new StepError("Tab 4 not found."))).toBe(true);
+    expect(isTabUnavailableError(new StepError("Tab 4 is no longer open."))).toBe(true);
+    expect(isTabUnavailableError(new Error("Restricted browser URL cannot be controlled"))).toBe(
+      true,
+    );
+    expect(isTabUnavailableError(new Error("Target page, context or browser has been closed"))).toBe(
+      true,
+    );
+    expect(isTabUnavailableError(new Error("Browser \"Work\" not found."))).toBe(false);
+    expect(isTabUnavailableError(new Error("Extension control is paused"))).toBe(false);
   });
 });
 

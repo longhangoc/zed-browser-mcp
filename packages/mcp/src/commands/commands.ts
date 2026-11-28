@@ -18,6 +18,7 @@ import {
   cap,
   capTail,
   compactJson,
+  isTabUnavailableError,
   readCap,
   sleep,
   StepError,
@@ -692,15 +693,29 @@ export const COMMANDS: readonly CommandDef[] = [
         }
         case "select": {
           const tabId = parsePositiveInt(ctx.parsed.args[1]!, "tabId");
-          const tab = await ctx.backend.selectTab(tabId);
-          ctx.setCurrentTabId(tab.id);
-          return { output: `Selected tab [${tab.id}] ${tab.title || tab.url}` };
+          try {
+            const tab = await ctx.backend.selectTab(tabId);
+            ctx.setCurrentTabId(tab.id);
+            return { output: `Selected tab [${tab.id}] ${tab.title || tab.url}` };
+          } catch (err) {
+            if (isTabUnavailableError(err)) {
+              await ctx.releaseTab(tabId);
+            }
+            throw err;
+          }
         }
         case "close": {
           const targetId = ctx.parsed.args[1]
             ? parsePositiveInt(ctx.parsed.args[1]!, "tabId")
             : (ctx.tabId ?? (await ctx.backend.currentTabId()));
-          await ctx.backend.closeTab(targetId);
+          try {
+            await ctx.backend.closeTab(targetId);
+          } catch (err) {
+            if (targetId !== undefined && isTabUnavailableError(err)) {
+              await ctx.releaseTab(targetId);
+            }
+            throw err;
+          }
           if (targetId !== undefined) {
             await ctx.releaseTab(targetId);
             if (targetId === ctx.tabId) {

@@ -1,5 +1,5 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import type { BrowserBackend, Capability, SessionIO } from "../contracts.js";
+import type { BrowserBackend, Capability, SessionIO, TabContext } from "../contracts.js";
 import {
   availableCommands,
   COMMANDS_BY_NAME,
@@ -13,7 +13,7 @@ import { hiddenTabs } from "./hidden-tabs.js";
 import {
   cap,
   errorMessage,
-  isPageClosedError,
+  isTabUnavailableError,
   MAX_IMAGES,
   RESPONSE_CAP,
   StepError,
@@ -76,7 +76,11 @@ export class CommandEngine {
     try {
       const openTabs = await this.backend.listTabs();
       const openIds = new Set(openTabs.map((t) => t.id));
-      for (const tabId of [...this.tabStates.keys()]) {
+      const trackedIds = new Set<number>([
+        ...this.tabStates.keys(),
+        ...this.sessionTabs.values(),
+      ]);
+      for (const tabId of trackedIds) {
         if (!openIds.has(tabId)) {
           await this.releaseTab(tabId);
         }
@@ -113,10 +117,9 @@ export class CommandEngine {
     sessionId: string,
     requestedTabId?: number,
   ): Promise<TabSessionContext> {
-    const tabId =
-      requestedTabId ??
-      this.sessionTabs.get(sessionId) ??
-      (await this.backend.currentTabId());
+    const cachedTabId =
+      requestedTabId === undefined ? this.sessionTabs.get(sessionId) : undefined;
+    let tabId = requestedTabId ?? cachedTabId ?? (await this.backend.currentTabId());
 
     if (tabId === undefined) {
       throw new StepError(
@@ -124,7 +127,41 @@ export class CommandEngine {
       );
     }
 
-    const tabCtx = await this.backend.tab(tabId);
+    let tabCtx: TabContext;
+    try {
+      tabCtx = await this.backend.tab(tabId);
+    } catch (err) {
+      if (!isTabUnavailableError(err)) {
+        throw err;
+      }
+
+      await this.releaseTab(tabId);
+
+      if (requestedTabId !== undefined || cachedTabId === undefined) {
+        throw err;
+      }
+
+      const fallbackTabId = await this.backend.currentTabId();
+      if (fallbackTabId === undefined) {
+        throw new StepError(
+          "No active browser tab. Open one with `tab new` or list tabs with `tab list`.",
+        );
+      }
+      if (fallbackTabId === tabId) {
+        throw err;
+      }
+
+      tabId = fallbackTabId;
+      try {
+        tabCtx = await this.backend.tab(tabId);
+      } catch (retryErr) {
+        if (isTabUnavailableError(retryErr)) {
+          await this.releaseTab(tabId);
+        }
+        throw retryErr;
+      }
+    }
+
     hiddenTabs.track(tabId, tabCtx.cdp, tabCtx.page);
 
     let state = this.tabStates.get(tabId);
@@ -306,7 +343,7 @@ export class CommandEngine {
           });
         }
       } catch (err) {
-        if (tabCtx && isPageClosedError(err)) {
+        if (tabCtx && isTabUnavailableError(err)) {
           await this.releaseTab(tabCtx.tabId);
         }
         outputLines.push(`Step ${line.step} (${echo}) failed: ${errorMessage(err)}`);

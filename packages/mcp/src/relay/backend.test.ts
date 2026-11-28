@@ -16,6 +16,8 @@ import {
   type TabSnapshot,
   type WelcomeMessage,
 } from "@zed-browser-mcp/protocol";
+import { CommandEngine } from "../commands/engine.js";
+import type { SessionIO } from "../contracts.js";
 import { loadOrCreateIdentity } from "../daemon/identity.js";
 import { AllowedExtensionIds } from "./extension-ids.js";
 import { RelayServer } from "./server.js";
@@ -48,6 +50,8 @@ interface MockExtensionHandle {
   welcome: WelcomeMessage;
   pairingCodeValue?: string;
   cdpCalls: Array<{ method: string; params?: Record<string, unknown> }>;
+  attachCalls: number[];
+  closedTabIds: number[];
   sendState(
     tabs: TabSnapshot[],
     opts?: { pairing?: "unpaired" | "pending" | "paired" | "rejected"; paused?: boolean; label?: string },
@@ -77,6 +81,8 @@ async function connectMockExtension(
   let closedCode: number | undefined;
   const closeWaiters: Array<(code: number) => void> = [];
   const cdpCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+  const attachCalls: number[] = [];
+  const closedTabIds: number[] = [];
   let handshakeComplete = false;
 
   ws.on("message", (raw) => {
@@ -93,6 +99,18 @@ async function connectMockExtension(
 
     if (options.handleCommands) {
       if (msg.type === "attach") {
+        attachCalls.push(msg.tabId);
+        if (closedTabIds.includes(msg.tabId)) {
+          ws.send(
+            JSON.stringify({
+              type: "attach",
+              id: msg.id,
+              tabId: msg.tabId,
+              error: `No tab with given id ${msg.tabId}.`,
+            } satisfies ExtensionMessage),
+          );
+          return;
+        }
         ws.send(
           JSON.stringify({
             type: "attach",
@@ -105,6 +123,25 @@ async function connectMockExtension(
         ws.send(
           JSON.stringify({
             type: "detach",
+            id: msg.id,
+            tabId: msg.tabId,
+          } satisfies ExtensionMessage),
+        );
+      } else if (msg.type === "activateTab") {
+        ws.send(
+          JSON.stringify({
+            type: "activateTab",
+            id: msg.id,
+            tabId: msg.tabId,
+          } satisfies ExtensionMessage),
+        );
+      } else if (msg.type === "closeTab") {
+        // Deliberately omit pushing a `state` message to simulate the 25 ms
+        // STATE_DEBOUNCE_MS window in packages/extension/src/background.ts.
+        closedTabIds.push(msg.tabId);
+        ws.send(
+          JSON.stringify({
+            type: "closeTab",
             id: msg.id,
             tabId: msg.tabId,
           } satisfies ExtensionMessage),
@@ -237,6 +274,8 @@ async function connectMockExtension(
     welcome: welcomeMsg,
     pairingCodeValue: derivedCode,
     cdpCalls,
+    attachCalls,
+    closedTabIds,
     sendState,
     close: () =>
       new Promise((resolve) => {
@@ -555,5 +594,80 @@ describe("RelayBackend", () => {
     expect(ctx2.page).not.toBe(ctx1.page);
 
     await ext2.close();
+  });
+
+  it("optimistically removes closed tabs in RelayBackend.closeTab so `tab close\\ntab list` and `tab close\\nsnapshot` batches see fresh state", async () => {
+    const { server, backend } = await setupHarness();
+
+    const ext = await connectMockExtension(server.port, "profile-close-batch", {
+      pairing: "paired",
+      handleCommands: true,
+      tabs: [
+        { id: 1, windowId: 1, url: "https://one.example/", title: "One", active: false },
+        { id: 2, windowId: 1, url: "https://two.example/", title: "Two", active: true },
+        { id: 3, windowId: 1, url: "https://three.example/", title: "Three", active: false },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const io: SessionIO = {
+      readFile: async () => {
+        throw new Error("ENOENT");
+      },
+      writeFile: async (p) => p,
+    };
+
+    const realTab = backend.tab.bind(backend);
+    vi.spyOn(backend, "tab").mockImplementation(async (tabId: number) => {
+      const ctx = await realTab(tabId);
+      vi.spyOn(ctx.page, "ariaSnapshot").mockResolvedValue('- button "Ready" [ref=e1]');
+      return ctx;
+    });
+
+    const engine = new CommandEngine(backend);
+
+    // Batch 1: `snapshot` (claims active tab 2), then `tab close`, then `tab list`
+    const listBatchRes = await engine.execute(
+      "sess-close",
+      io,
+      [],
+      ["snapshot", "tab close", "tab list"].join("\n"),
+    );
+    expect(listBatchRes.isError).not.toBe(true);
+    const listText = listBatchRes.content[0]?.type === "text" ? listBatchRes.content[0].text : "";
+    expect(ext.closedTabIds).toEqual([2]);
+    expect(listText).toContain("[1]");
+    expect(listText).toContain("[3]");
+    expect(listText).not.toContain("[2]");
+    expect(backend.browsers().list()[0]?.tabCount).toBe(2);
+
+    // Batch 2: `tab close` (tab 1, now first fallback active) followed immediately by `snapshot` on remaining tab 3
+    const snapBatchRes = await engine.execute(
+      "sess-close",
+      io,
+      [],
+      ["tab close", "snapshot"].join("\n"),
+    );
+    expect(snapBatchRes.isError).not.toBe(true);
+    const snapText = snapBatchRes.content[0]?.type === "text" ? snapBatchRes.content[0].text : "";
+    expect(snapText).toContain('button "Ready" [ref=e1]');
+    expect(ext.closedTabIds).toEqual([2, 1]);
+    expect(ext.attachCalls).toEqual([2, 3]);
+    expect(await backend.currentTabId()).toBe(3);
+
+    // Closing the final tab leaves no tabs and `tab close\nsnapshot` fails cleanly without attaching closed tab 3
+    const emptyBatchRes = await engine.execute(
+      "sess-close",
+      io,
+      [],
+      ["tab close", "snapshot"].join("\n"),
+    );
+    expect(emptyBatchRes.isError).toBe(true);
+    const emptyText = emptyBatchRes.content[0]?.type === "text" ? emptyBatchRes.content[0].text : "";
+    expect(emptyText).toContain("No active browser tab");
+    expect(ext.attachCalls).toEqual([2, 3]);
+
+    await engine.dispose();
+    await ext.close();
   });
 });

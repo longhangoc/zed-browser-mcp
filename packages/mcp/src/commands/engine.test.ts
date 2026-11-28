@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { BrowserBackend, BrowserInfo, SessionIO, TabInfo } from "../contracts.js";
 import { releaseAgentCdp, waitForCdpEvent } from "./cdp.js";
 import { CommandEngine } from "./engine.js";
-import { MAX_IMAGES, RESPONSE_CAP } from "./output.js";
+import { MAX_IMAGES, RESPONSE_CAP, StepError } from "./output.js";
 import { createTabState } from "./tab-state.js";
 
 function makeTinyJpeg(): Buffer {
@@ -695,5 +695,241 @@ describe("CommandEngine", () => {
 
     const badScroll = await engine.execute("sess-1", io, [], "scroll sideways");
     expect(badScroll.isError).toBe(true);
+  });
+
+  it("evicts stale sessionTabs and recovers via currentTabId after external tab close before tabStates is populated", async () => {
+    const page1 = createMockPage({ url: vi.fn(() => "https://one.example/") });
+    const page2 = createMockPage({ url: vi.fn(() => "https://two.example/") });
+    const cdp = createMockCdp();
+    const backend = createStubBackend(page1, cdp);
+    const liveTabs = new Map<number, { info: TabInfo; page: Page }>([
+      [
+        1,
+        {
+          info: {
+            id: 1,
+            browserId: "b1",
+            windowId: 1,
+            url: "https://one.example/",
+            title: "One",
+            active: true,
+          },
+          page: page1,
+        },
+      ],
+      [
+        2,
+        {
+          info: {
+            id: 2,
+            browserId: "b1",
+            windowId: 1,
+            url: "https://two.example/",
+            title: "Two",
+            active: false,
+          },
+          page: page2,
+        },
+      ],
+    ]);
+    let currentId: number | undefined = 1;
+
+    (backend.listTabs as ReturnType<typeof vi.fn>).mockImplementation(async () =>
+      [...liveTabs.values()].map((entry) => entry.info),
+    );
+    (backend.currentTabId as ReturnType<typeof vi.fn>).mockImplementation(async () => currentId);
+    (backend.selectTab as ReturnType<typeof vi.fn>).mockImplementation(async (tabId: number) => {
+      const entry = liveTabs.get(tabId);
+      if (!entry) {
+        throw new StepError(`Tab ${tabId} not found.`);
+      }
+      currentId = tabId;
+      return entry.info;
+    });
+    (backend.tab as ReturnType<typeof vi.fn>).mockImplementation(async (tabId: number) => {
+      const entry = liveTabs.get(tabId);
+      if (!entry) {
+        throw new StepError(`Tab ${tabId} not found.`);
+      }
+      return { info: entry.info, page: entry.page, cdp };
+    });
+
+    const engine = new CommandEngine(backend);
+    const io = createMockIO();
+
+    // Select tab 2 without running any requiresTab command (tabStates stays empty for tab 2)
+    const selectRes = await engine.execute("sess-1", io, [], "tab select 2");
+    expect(selectRes.isError).not.toBe(true);
+
+    // Externally close tab 2 in Chrome; tab 1 becomes active
+    liveTabs.delete(2);
+    currentId = 1;
+
+    // Next requiresTab command must evict stale sessionTabs[sess-1]=2 and immediately recover on tab 1
+    const res = await engine.execute("sess-1", io, [], "get url");
+    expect(res.isError).not.toBe(true);
+    const text = res.content[0]?.type === "text" ? res.content[0].text : "";
+    expect(text).toContain("https://one.example/");
+    expect(backend.release).toHaveBeenCalledWith(2);
+  });
+
+  it("evicts stale sessionTabs on restricted-URL transition during tab() or command execution and when no fallback tab exists", async () => {
+    const page1 = createMockPage({ url: vi.fn(() => "https://one.example/") });
+    const page2 = createMockPage({ url: vi.fn(() => "https://two.example/") });
+    const cdp = createMockCdp();
+    const backend = createStubBackend(page1, cdp);
+    let currentId: number | undefined = 2;
+    let tab2Error: Error | undefined;
+
+    (backend.currentTabId as ReturnType<typeof vi.fn>).mockImplementation(async () => currentId);
+    (backend.tab as ReturnType<typeof vi.fn>).mockImplementation(async (tabId: number) => {
+      if (tabId === 2) {
+        if (tab2Error) {
+          throw tab2Error;
+        }
+        return {
+          info: {
+            id: 2,
+            browserId: "b1",
+            windowId: 1,
+            url: "https://two.example/",
+            title: "Two",
+            active: true,
+          },
+          page: page2,
+          cdp,
+        };
+      }
+      if (tabId === 1) {
+        return {
+          info: {
+            id: 1,
+            browserId: "b1",
+            windowId: 1,
+            url: "https://one.example/",
+            title: "One",
+            active: true,
+          },
+          page: page1,
+          cdp,
+        };
+      }
+      throw new StepError(`Tab ${tabId} not found.`);
+    });
+
+    const engine = new CommandEngine(backend);
+    const io = createMockIO();
+
+    // Populate sessionTabs via `tab new` (returns id 2)
+    await engine.execute("sess-1", io, [], "tab new https://two.example/");
+
+    // Case A: Tab 2 closes with no remaining tabs (`currentTabId` -> undefined)
+    tab2Error = new StepError("Tab 2 is no longer open.");
+    currentId = undefined;
+    const noTabRes = await engine.execute("sess-1", io, [], "get url");
+    expect(noTabRes.isError).toBe(true);
+    expect(backend.release).toHaveBeenCalledWith(2);
+
+    // Later tab 1 opens; sessionTabs must not stay wedged on tab 2
+    currentId = 1;
+    const tabCallsBefore = (backend.tab as ReturnType<typeof vi.fn>).mock.calls.length;
+    const recoveredRes = await engine.execute("sess-1", io, [], "get url");
+    expect(recoveredRes.isError).not.toBe(true);
+    expect(
+      (backend.tab as ReturnType<typeof vi.fn>).mock.calls
+        .slice(tabCallsBefore)
+        .map((c) => c[0]),
+    ).toEqual([1]);
+
+    // Case B: Already-bound tab 2 transitions to chrome://settings mid-command
+    tab2Error = undefined;
+    await engine.execute("sess-1", io, [], "tab select 2");
+    await engine.execute("sess-1", io, [], "get url");
+    (page2.ariaSnapshot as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      new Error("Restricted browser URL cannot be controlled"),
+    );
+    const restrictedDuringRun = await engine.execute("sess-1", io, [], "snapshot");
+    expect(restrictedDuringRun.isError).toBe(true);
+
+    // sessionTabs must have been evicted so subsequent command resolves currentTabId (1) directly
+    currentId = 1;
+    const callsBeforeB = (backend.tab as ReturnType<typeof vi.fn>).mock.calls.length;
+    const afterRestricted = await engine.execute("sess-1", io, [], "get url");
+    expect(afterRestricted.isError).not.toBe(true);
+    expect(
+      (backend.tab as ReturnType<typeof vi.fn>).mock.calls
+        .slice(callsBeforeB)
+        .map((c) => c[0]),
+    ).toEqual([1]);
+  });
+
+  it("reconcileTabs evicts sessionTabs entries set by tab new/select before tabStates is populated", async () => {
+    const page1 = createMockPage({ url: vi.fn(() => "https://one.example/") });
+    const page3 = createMockPage({ url: vi.fn(() => "https://three.example/") });
+    const cdp = createMockCdp();
+    const backend = createStubBackend(page1, cdp);
+
+    let disconnectListener: ((browserId: string) => void) | undefined;
+    (backend.onBrowserDisconnect as ReturnType<typeof vi.fn>).mockImplementation(
+      (listener: (browserId: string) => void) => {
+        disconnectListener = listener;
+        return () => {
+          disconnectListener = undefined;
+        };
+      },
+    );
+
+    let openTabs: TabInfo[] = [
+      {
+        id: 1,
+        browserId: "b1",
+        windowId: 1,
+        url: "https://one.example/",
+        title: "One",
+        active: true,
+      },
+    ];
+    let currentId: number | undefined = 1;
+
+    (backend.listTabs as ReturnType<typeof vi.fn>).mockImplementation(async () => openTabs);
+    (backend.currentTabId as ReturnType<typeof vi.fn>).mockImplementation(async () => currentId);
+    (backend.tab as ReturnType<typeof vi.fn>).mockImplementation(async (tabId: number) => {
+      if (tabId === 3) {
+        return { info: openTabs[0]!, page: page3, cdp };
+      }
+      throw new StepError(`Tab ${tabId} not found.`);
+    });
+
+    const engine = new CommandEngine(backend);
+    const io = createMockIO();
+
+    // `tab new` sets sessionTabs[sess-1] = 2 without populating tabStates
+    await engine.execute("sess-1", io, [], "tab new https://two.example/");
+
+    // Browser b1 disconnects, leaving only tab 3 on another browser
+    openTabs = [
+      {
+        id: 3,
+        browserId: "b2",
+        windowId: 1,
+        url: "https://three.example/",
+        title: "Three",
+        active: true,
+      },
+    ];
+    currentId = 3;
+
+    expect(disconnectListener).toBeDefined();
+    disconnectListener!("b1");
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(backend.release).toHaveBeenCalledWith(2);
+
+    const res = await engine.execute("sess-1", io, [], "get url");
+    expect(res.isError).not.toBe(true);
+    expect(res.content[0]?.type === "text" ? res.content[0].text : "").toContain(
+      "https://three.example/",
+    );
+    expect(backend.tab).not.toHaveBeenCalledWith(2);
   });
 });
